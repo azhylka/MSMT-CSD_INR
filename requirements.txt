@@ -1,0 +1,24 @@
+# Core ML
+--extra-index-url https://download.pytorch.org/whl/cu121
+torch
+torchvision
+torchaudio
+
+# Scientific
+numpy
+scipy
+
+# Medical imaging
+nibabel
+
+# Image I/O
+pillow
+
+# Training utilities
+tqdm
+wandb
+
+# Inference API
+fastapi
+uvicorn[standard]
+pydantic
