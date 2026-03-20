@@ -8,16 +8,28 @@ together with all metadata required by the inference API.
 Supported input formats
 -----------------------
 2-D : PNG / JPG / TIFF / BMP  (single channel or RGB)
-3-D : NIfTI  (.nii or .nii.gz)
+3-D : NIfTI  (.nii or .nii.gz) — scalar intensity volume
+4-D : NIfTI  (.nii or .nii.gz) — multi-channel volume, e.g. SH coefficients
+      for fiber orientation distributions (FODs)
+
+Auto-detection for 4-D NIfTI
+------------------------------
+When a 4-D NIfTI is supplied the script automatically sets:
+  --no-normalize   (SH coefficients must not be shifted/scaled to [0, 1])
+  --linear-output  (output activation must be linear, not Sigmoid)
+Pass --normalize / --no-linear-output explicitly to override.
 
 Examples
 --------
 # Train on a PNG image
 python train_image.py --image path/to/photo.png --output output/
 
-# Train on a 3-D NIfTI volume with custom hyperparameters
+# Train on a 3-D NIfTI intensity volume
 python train_image.py --image brain.nii.gz --output out/ \\
     --epochs 200 --lr 5e-4 --hidden-dim 512 --n-layers 6 --lpos 512
+
+# Train on a 4-D FOD/SH NIfTI (auto-configured)
+python train_image.py --image fod.nii.gz --output out/
 
 # Force CPU training
 python train_image.py --image photo.png --output out/ --device cpu
@@ -65,6 +77,25 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-gaussian", action="store_true",
                    help="Use sinusoidal positional encoding instead of "
                         "Gaussian Fourier features.")
+
+    norm_grp = p.add_mutually_exclusive_group()
+    norm_grp.add_argument(
+        "--normalize", dest="normalize", action="store_true", default=None,
+        help="Force value normalization to [0, 1] (default for 2-D / 3-D).",
+    )
+    norm_grp.add_argument(
+        "--no-normalize", dest="normalize", action="store_false",
+        help="Keep raw values without normalization (default for 4-D NIfTI, "
+             "e.g. SH / FOD volumes whose coefficients can be negative).",
+    )
+
+    p.add_argument(
+        "--linear-output", action="store_true", default=None,
+        help="Use a linear (no-activation) output layer. "
+             "Auto-enabled for 4-D NIfTI. Required for unbounded targets "
+             "such as SH / FOD coefficients.",
+    )
+
     p.add_argument("--device", default=None, metavar="DEVICE",
                    help="PyTorch device string (e.g. 'cuda', 'cuda:1', 'cpu'). "
                         "Auto-detected when omitted.")
@@ -92,12 +123,26 @@ def train(args: argparse.Namespace) -> None:
     # ------------------------------------------------------------------
     # Data
     # ------------------------------------------------------------------
-    dataset = ImageDataset(args.image)
+    # args.normalize is None when the user supplied neither --normalize nor
+    # --no-normalize; ImageDataset auto-detects based on the file type.
+    dataset = ImageDataset(args.image, normalize=args.normalize)
     print(
-        f"Image  : {args.image}  |  shape {dataset.shape}  |  "
+        f"Image      : {args.image}  |  shape {dataset.shape}  |  "
         f"{dataset.n_channels} channel(s)  |  {dataset.ndim}-D"
     )
-    print(f"Pixels : {len(dataset):,}")
+    print(f"Normalized : {dataset.normalized}  "
+          f"(offset={dataset.value_offset:.4g}, scale={dataset.value_scale:.4g})")
+    print(f"Pixels     : {len(dataset):,}")
+
+    # ------------------------------------------------------------------
+    # Resolve linear_output: explicit flag > auto-detect from dataset
+    # ------------------------------------------------------------------
+    if args.linear_output is not None:
+        linear_output = args.linear_output
+    else:
+        # For un-normalised data (4-D NIfTI / SH) use a linear output head.
+        linear_output = not dataset.normalized
+    print(f"Linear out : {linear_output}")
 
     dataloader = DataLoader(
         dataset,
@@ -118,6 +163,7 @@ def train(args: argparse.Namespace) -> None:
         n_layers=args.n_layers,
         sigma=args.sigma,
         gaussian=not args.no_gaussian,
+        linear_output=linear_output,
     ).to(device)
 
     n_params = sum(p.numel() for p in model.parameters())
@@ -176,6 +222,7 @@ def train(args: argparse.Namespace) -> None:
         "n_layers": args.n_layers,
         "sigma": args.sigma,
         "gaussian": not args.no_gaussian,
+        "linear_output": linear_output,
     }
 
     checkpoint = {
@@ -184,6 +231,11 @@ def train(args: argparse.Namespace) -> None:
         "image_shape": list(dataset.shape),
         "n_channels": dataset.n_channels,
         "ndim": dataset.ndim,
+        "normalized": dataset.normalized,
+        # Stored so callers can invert the normalization:
+        #   original_value = prediction * value_scale + value_offset
+        "value_offset": dataset.value_offset,
+        "value_scale": dataset.value_scale,
         "source_image": str(args.image),
     }
 

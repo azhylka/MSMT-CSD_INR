@@ -26,13 +26,26 @@ class ImageINR(nn.Module):
         n_layers: int = 4,
         sigma: float = 10.0,
         gaussian: bool = True,
+        linear_output: bool = False,
     ) -> None:
+        """
+        Parameters
+        ----------
+        linear_output : bool
+            When False (default) a Sigmoid activation is applied to the final
+            layer, constraining predictions to (0, 1) — suitable for normalised
+            intensity images.
+            When True the output layer is linear (no activation), allowing
+            unbounded predictions — required for SH / FOD coefficient volumes
+            whose values can be negative or exceed 1.
+        """
         super().__init__()
 
         self.in_dim = in_dim
         self.gaussian = gaussian
         self.Lpos = lpos
         self.sigma = sigma
+        self.linear_output = linear_output
 
         if gaussian:
             input_size = lpos * 2
@@ -45,7 +58,11 @@ class ImageINR(nn.Module):
         layers = [nn.Linear(input_size, hidden_dim), nn.ReLU()]
         for _ in range(n_layers - 1):
             layers += [nn.Linear(hidden_dim, hidden_dim), nn.ReLU()]
-        layers += [nn.Linear(hidden_dim, out_channels), nn.Sigmoid()]
+
+        if linear_output:
+            layers += [nn.Linear(hidden_dim, out_channels)]
+        else:
+            layers += [nn.Linear(hidden_dim, out_channels), nn.Sigmoid()]
 
         self.mlp = nn.Sequential(*layers)
 

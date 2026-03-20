@@ -23,12 +23,17 @@ POST /predict
     Body  : {"coordinates": [[x1, y1], [x2, y2], ...]}
     Reply : {"predictions": [[v1, ...], [v2, ...], ...], "shape": [N, C]}
 
+    Add ?invert_normalization=true to get values in the original physical
+    range (e.g. raw SH coefficient magnitudes when the model was trained
+    without normalization, or original intensity units for normalized volumes).
+
 POST /predict/chunked
     Same as /predict but splits coordinates into chunks and processes them
     in parallel threads — useful for very large coordinate sets on CPU.
 
 GET  /model_info
-    Returns model configuration, expected coordinate dimensionality, etc.
+    Returns model configuration, coordinate dimensionality, normalization
+    stats, and whether raw or normalized values are returned by default.
 
 GET  /health
     Liveness probe.
@@ -38,7 +43,6 @@ import argparse
 import asyncio
 import os
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from typing import List
 
 import torch
@@ -86,6 +90,8 @@ class PredictRequest(BaseModel):
 class PredictResponse(BaseModel):
     predictions: List[List[float]]
     shape: List[int]
+    # Tells the caller whether inverse normalization was applied
+    inverted: bool = False
 
 
 class ModelInfoResponse(BaseModel):
@@ -95,6 +101,10 @@ class ModelInfoResponse(BaseModel):
     ndim: int
     source_image: str
     device: str
+    normalized: bool
+    value_offset: float
+    value_scale: float
+    linear_output: bool
     model_config_: dict  # renamed to avoid clash with Pydantic v2 reserved name
 
 
@@ -128,16 +138,37 @@ def _infer_chunked(
     tensor = torch.tensor(coords, dtype=torch.float32)
     chunks = tensor.split(chunk_size)
 
-    futures = [
-        _executor.submit(_infer_batch, chunk)
-        for chunk in chunks
-    ]
+    futures = [_executor.submit(_infer_batch, chunk) for chunk in chunks]
     results = [f.result() for f in futures]
     return torch.cat(results, dim=0)
 
 
+def _apply_inverse_norm(result: torch.Tensor) -> torch.Tensor:
+    """Convert model output from training space back to original physical units.
+
+    original_value = prediction * value_scale + value_offset
+
+    For models trained without normalization (e.g. SH/FOD volumes) scale=1
+    and offset=0, so this is a no-op.
+    """
+    scale = _checkpoint_meta.get("value_scale", 1.0)
+    offset = _checkpoint_meta.get("value_offset", 0.0)
+    return result * scale + offset
+
+
+def _validate_coords(coords: List[List[float]]) -> None:
+    expected_dim = _checkpoint_meta["model_config"]["in_dim"]
+    for i, coord in enumerate(coords):
+        if len(coord) != expected_dim:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Coordinate {i} has {len(coord)} element(s); "
+                       f"model expects {expected_dim}.",
+            )
+
+
 # ---------------------------------------------------------------------------
-# Startup / shutdown
+# Startup
 # ---------------------------------------------------------------------------
 
 def _load_model(checkpoint_path: str, device: str | None) -> None:
@@ -152,9 +183,13 @@ def _load_model(checkpoint_path: str, device: str | None) -> None:
     _model.load_state_dict(ckpt["model_state_dict"])
     _model.eval()
 
+    cfg = ckpt["model_config"]
     print(f"[api_server] Model loaded on {_device}")
-    print(f"[api_server] in_dim={ckpt['model_config']['in_dim']}, "
-          f"out_channels={ckpt['model_config']['out_channels']}")
+    print(f"[api_server] in_dim={cfg['in_dim']}, out_channels={cfg['out_channels']}, "
+          f"linear_output={cfg.get('linear_output', False)}")
+    print(f"[api_server] normalized={ckpt.get('normalized', True)}, "
+          f"value_offset={ckpt.get('value_offset', 0.0):.4g}, "
+          f"value_scale={ckpt.get('value_scale', 1.0):.4g}")
 
 
 # ---------------------------------------------------------------------------
@@ -175,50 +210,66 @@ async def model_info():
     if _model is None:
         raise HTTPException(status_code=503, detail="Model not loaded")
     meta = _checkpoint_meta
+    cfg = meta["model_config"]
     return ModelInfoResponse(
-        in_dim=meta["model_config"]["in_dim"],
-        out_channels=meta["model_config"]["out_channels"],
+        in_dim=cfg["in_dim"],
+        out_channels=cfg["out_channels"],
         image_shape=meta.get("image_shape", []),
-        ndim=meta.get("ndim", meta["model_config"]["in_dim"]),
+        ndim=meta.get("ndim", cfg["in_dim"]),
         source_image=meta.get("source_image", ""),
         device=_device,
-        model_config_=meta["model_config"],
+        normalized=meta.get("normalized", True),
+        value_offset=meta.get("value_offset", 0.0),
+        value_scale=meta.get("value_scale", 1.0),
+        linear_output=cfg.get("linear_output", False),
+        model_config_=cfg,
     )
 
 
 @app.post("/predict", response_model=PredictResponse)
-async def predict(request: PredictRequest):
+async def predict(
+    request: PredictRequest,
+    invert_normalization: bool = False,
+):
     """Evaluate the model at all provided coordinates in a single batch.
 
     Coordinates must be normalized to [-1, 1] along each spatial axis.
     The number of values per coordinate must match the model's ``in_dim``
-    (2 for a 2-D image, 3 for a 3-D volume).
+    (2 for a 2-D image, 3 for a 3-D or 4-D volume such as FOD/SH).
+
+    Parameters
+    ----------
+    invert_normalization : bool
+        When True the predictions are converted back to the original physical
+        units using the scale/offset stored in the checkpoint.  Has no effect
+        when the model was trained without normalization (scale=1, offset=0).
     """
     if _model is None:
         raise HTTPException(status_code=503, detail="Model not loaded")
 
-    expected_dim = _checkpoint_meta["model_config"]["in_dim"]
-    for i, coord in enumerate(request.coordinates):
-        if len(coord) != expected_dim:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Coordinate {i} has {len(coord)} element(s); "
-                       f"model expects {expected_dim}.",
-            )
+    _validate_coords(request.coordinates)
 
     loop = asyncio.get_event_loop()
     result: torch.Tensor = await loop.run_in_executor(
         _executor, _infer_coords, request.coordinates
     )
 
+    if invert_normalization:
+        result = _apply_inverse_norm(result)
+
     return PredictResponse(
         predictions=result.tolist(),
         shape=list(result.shape),
+        inverted=invert_normalization,
     )
 
 
 @app.post("/predict/chunked", response_model=PredictResponse)
-async def predict_chunked(request: PredictRequest, chunk_size: int = 1024):
+async def predict_chunked(
+    request: PredictRequest,
+    chunk_size: int = 1024,
+    invert_normalization: bool = False,
+):
     """Evaluate the model at all provided coordinates using parallel chunks.
 
     The coordinate list is split into chunks of *chunk_size* and processed
@@ -229,18 +280,13 @@ async def predict_chunked(request: PredictRequest, chunk_size: int = 1024):
     ----------
     chunk_size : int
         Number of coordinates per chunk (query parameter, default 1024).
+    invert_normalization : bool
+        See /predict.
     """
     if _model is None:
         raise HTTPException(status_code=503, detail="Model not loaded")
 
-    expected_dim = _checkpoint_meta["model_config"]["in_dim"]
-    for i, coord in enumerate(request.coordinates):
-        if len(coord) != expected_dim:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Coordinate {i} has {len(coord)} element(s); "
-                       f"model expects {expected_dim}.",
-            )
+    _validate_coords(request.coordinates)
 
     loop = asyncio.get_event_loop()
     result: torch.Tensor = await loop.run_in_executor(
@@ -250,9 +296,13 @@ async def predict_chunked(request: PredictRequest, chunk_size: int = 1024):
         chunk_size,
     )
 
+    if invert_normalization:
+        result = _apply_inverse_norm(result)
+
     return PredictResponse(
         predictions=result.tolist(),
         shape=list(result.shape),
+        inverted=invert_normalization,
     )
 
 
