@@ -22,4 +22,8 @@ dependencies:
   - pytest
   - pillow
   - seaborn
+  - fastapi
+  - uvicorn
+  - pydantic
+  - tqdm
 prefix: /home/tom/mambaforge/envs/nesh310
