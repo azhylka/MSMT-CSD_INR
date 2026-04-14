@@ -64,7 +64,7 @@ class TrainConfig:
     output: str = "output/"
     epochs: int = 100
     lr: float = 1e-3
-    batch_size: int = 4096
+    batch_size: int = 32768
     hidden_dim: int = 256
     n_layers: int = 4
     lpos: int = 256
@@ -77,6 +77,9 @@ class TrainConfig:
     device: Optional[str] = None
     num_workers: int = 0
     checkpoint_name: str = "model.pt"
+    # Performance options
+    amp: bool = True       # automatic mixed precision (fp16 on CUDA, no-op on CPU)
+    compile_model: bool = False  # torch.compile — faster steady-state, ~30 s warm-up
 
 
 # ---------------------------------------------------------------------------
@@ -96,7 +99,7 @@ def parse_args() -> argparse.Namespace:
                    help="Number of training epochs.")
     p.add_argument("--lr", type=float, default=1e-3,
                    help="Initial learning rate for Adam.")
-    p.add_argument("--batch-size", type=int, default=4096,
+    p.add_argument("--batch-size", type=int, default=32768,
                    help="Number of coordinate samples per training step.")
     p.add_argument("--hidden-dim", type=int, default=256,
                    help="Width of each hidden MLP layer.")
@@ -135,6 +138,21 @@ def parse_args() -> argparse.Namespace:
                    help="DataLoader worker processes.")
     p.add_argument("--checkpoint-name", default="model.pt",
                    help="Filename for the saved checkpoint.")
+
+    amp_grp = p.add_mutually_exclusive_group()
+    amp_grp.add_argument(
+        "--amp", dest="amp", action="store_true", default=True,
+        help="Enable automatic mixed precision (fp16 on CUDA). Default: on.",
+    )
+    amp_grp.add_argument(
+        "--no-amp", dest="amp", action="store_false",
+        help="Disable automatic mixed precision.",
+    )
+    p.add_argument(
+        "--compile", dest="compile_model", action="store_true", default=False,
+        help="JIT-compile the model with torch.compile (PyTorch 2+). "
+             "Adds ~30 s warm-up but improves steady-state throughput.",
+    )
     return p.parse_args()
 
 
@@ -220,6 +238,13 @@ def train(
     print(f"Params : {n_params:,}")
 
     # ------------------------------------------------------------------
+    # Optional torch.compile (PyTorch 2+)
+    # ------------------------------------------------------------------
+    if cfg.compile_model:
+        print("Compiling model with torch.compile …")
+        model = torch.compile(model)
+
+    # ------------------------------------------------------------------
     # Optimiser & scheduler
     # ------------------------------------------------------------------
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr)
@@ -227,6 +252,14 @@ def train(
         optimizer, T_max=cfg.epochs, eta_min=cfg.lr * 1e-2
     )
     loss_fn = torch.nn.MSELoss()
+
+    # ------------------------------------------------------------------
+    # Mixed precision
+    # ------------------------------------------------------------------
+    use_amp = cfg.amp and "cuda" in device
+    device_type = "cuda" if "cuda" in device else "cpu"
+    scaler = torch.amp.GradScaler(device_type, enabled=use_amp)
+    print(f"AMP    : {'fp16' if use_amp else 'off'}")
 
     # ------------------------------------------------------------------
     # Training
@@ -242,14 +275,18 @@ def train(
         epoch_losses: list[float] = []
 
         for coords, values in dataloader:
-            coords = coords.to(device)
-            values = values.to(device)
+            coords = coords.to(device, non_blocking=True)
+            values = values.to(device, non_blocking=True)
 
-            optimizer.zero_grad()
-            pred = model(coords)
-            loss = loss_fn(pred, values)
-            loss.backward()
-            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+
+            with torch.autocast(device_type, enabled=use_amp):
+                pred = model(coords)
+                loss = loss_fn(pred, values)
+
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
 
             epoch_losses.append(loss.item())
 
@@ -331,27 +368,11 @@ def main() -> None:
         device=args.device,
         num_workers=args.num_workers,
         checkpoint_name=args.checkpoint_name,
+        amp=args.amp,
+        compile_model=args.compile_model,
     )
     train(cfg)
 
 
 if __name__ == "__main__":
-    args = parse_args()
-    cfg = TrainConfig(
-        image=args.image,
-        output=args.output,
-        epochs=args.epochs,
-        lr=args.lr,
-        batch_size=args.batch_size,
-        hidden_dim=args.hidden_dim,
-        n_layers=args.n_layers,
-        lpos=args.lpos,
-        sigma=args.sigma,
-        no_gaussian=args.no_gaussian,
-        normalize=args.normalize,
-        linear_output=args.linear_output,
-        device=args.device,
-        num_workers=args.num_workers,
-        checkpoint_name=args.checkpoint_name,
-    )
-    train(cfg)
+    main()

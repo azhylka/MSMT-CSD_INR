@@ -346,7 +346,7 @@ async def start_training(
     file: UploadFile,
     epochs: int = Form(100),
     lr: float = Form(1e-3),
-    batch_size: int = Form(4096),
+    batch_size: int = Form(32768),
     hidden_dim: int = Form(256),
     n_layers: int = Form(4),
     lpos: int = Form(256),
@@ -358,6 +358,8 @@ async def start_training(
     linear_output: Optional[bool] = Form(None),
     device: Optional[str] = Form(None),
     checkpoint_name: str = Form("model.pt"),
+    amp: bool = Form(True),
+    compile_model: bool = Form(False),
 ):
     """Upload an image file and start training an INR in the background.
 
@@ -398,6 +400,8 @@ async def start_training(
         linear_output=linear_output,
         device=device,
         checkpoint_name=checkpoint_name,
+        amp=amp,
+        compile_model=compile_model,
     )
 
     job = _TrainJob(
