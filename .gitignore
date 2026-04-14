@@ -1,2 +1,19 @@
 __pycache__/
 *.egg-info/
+*.pyc
+
+# Virtual environment
+.venv/
+
+# Training outputs and model checkpoints
+out/
+*.pt
+
+# Large data files
+*.nii.gz
+*.nii
+*.trk
+*.tck
+
+# IDE
+.idea/
