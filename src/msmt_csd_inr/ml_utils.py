@@ -136,9 +136,29 @@ class Trainer:
             coeff_image *= mask_img[:, :, :, None]
 
         if cfg["model_name"] in ["multishell", "split_multi"]:
+            # Reconstruct the full DWI series so that the predicted b0 is placed
+            # at *every* original b0 position (not just the first/last slot).
+            # grad_pred_img_rescale has shape (W, H, D, n_non_b0 + 1) where
+            # the last channel is the single predicted mean-b0.
+            n_orig_vols = grad_img.shape[-1]
+            full_pred = np.zeros((width, height, depth, n_orig_vols),
+                                 dtype=np.float32)
+
+            non_b0_idx = self.dataset.get_non_b0_used_orig_idx()
+            b0_idx     = self.dataset.get_b0_orig_idx()
+
+            # Place predicted non-b0 gradients at their original positions.
+            for i, vol_idx in enumerate(non_b0_idx):
+                full_pred[..., vol_idx] = grad_pred_img_rescale[..., i]
+
+            # Broadcast the single predicted b0 to all original b0 positions.
+            pred_b0 = grad_pred_img_rescale[..., -1]
+            for vol_idx in b0_idx:
+                full_pred[..., vol_idx] = pred_b0
+
             return (
                 nifti_img,
-                np.roll(grad_pred_img_rescale, 1, -1),
+                full_pred,
                 coeff_image[..., :-2],
                 coeff_image[..., -2],
                 coeff_image[..., -1],

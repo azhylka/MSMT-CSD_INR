@@ -51,6 +51,37 @@ def create_input_space_prop_upsampled(
     input_tensor = torch.cartesian_prod(x, y, z)
     return input_tensor.reshape(pred_width, pred_height, pred_depth, 3)
 
+def align_bvecs_to_world(bvecs: np.ndarray, affine: np.ndarray) -> np.ndarray:
+    """Rotate FSL b-vectors from image voxel space to world (scanner) space.
+
+    FSL stores b-vectors in the image coordinate system.  MRtrix3 and the
+    diffusion signal model expect directions in world/scanner space.  The
+    rotation is extracted from the NIfTI affine — voxel-size scaling and
+    translation are stripped out, leaving only the pure rotation (and any
+    axis flips encoded as negative diagonal elements).
+
+    For MRtrix .b/.grad files the vectors are already in world space and
+    this function should **not** be called.
+
+    Parameters
+    ----------
+    bvecs : (N, 3) array of unit gradient directions in image space.
+    affine : (4, 4) NIfTI affine matrix.
+
+    Returns
+    -------
+    (N, 3) array of unit gradient directions in world space.
+    """
+    # Strip voxel-size scaling from the linear part of the affine.
+    vox_sizes = np.sqrt((affine[:3, :3] ** 2).sum(axis=0))
+    rot = affine[:3, :3] / np.where(vox_sizes > 0, vox_sizes, 1.0)
+    bvecs_world = (rot @ bvecs.T).T
+    # Re-normalise (b0 vectors are zero-length; skip those).
+    norms = np.linalg.norm(bvecs_world, axis=1, keepdims=True)
+    norms = np.where(norms < 1e-10, 1.0, norms)
+    return bvecs_world / norms
+
+
 def get_dwi_indices(bvals: np.array, bval: float, delta: float):
     bval_low = bval - delta
     bval_high = bval + delta
@@ -82,6 +113,14 @@ class DiffusionDataset(Dataset):
     def get_directions(self) -> np.ndarray:
         pass
 
+    def get_b0_orig_idx(self) -> np.ndarray:
+        """Indices of b0 volumes in the *original* input DWI series."""
+        return np.array([], dtype=int)
+
+    def get_non_b0_used_orig_idx(self) -> np.ndarray:
+        """Indices of the used non-b0 volumes in the *original* input DWI series."""
+        return np.array([], dtype=int)
+
 class SingleShellDataset(DiffusionDataset):
     def __init__(
         self,
@@ -99,18 +138,20 @@ class SingleShellDataset(DiffusionDataset):
 
         if bvec_path and bval_path:
             self.bvals = parse_bvals(bval_path)
-            self.bvecs = parse_bvecs(bvec_path)
+            # FSL b-vectors are in image voxel space; rotate to world space so
+            # that the SH coefficients produced by the model align with MRtrix3.
+            self.bvecs = align_bvecs_to_world(parse_bvecs(bvec_path), nifti_file.affine)
         else:
             mrtrix_bvecs = parse_mrtrix(mrtrix_bvec_path)
             self.bvals = mrtrix_bvecs[:, -1]
-            self.bvecs = mrtrix_bvecs[:, :3]
+            self.bvecs = mrtrix_bvecs[:, :3]   # MRtrix is already in world space
 
         full_img = nifti_file.get_fdata()
         self.dwi_idx = (self.bvals > (shell - bval_delta)) & (self.bvals < (shell + bval_delta))
         output_array = full_img[..., self.dwi_idx]  # remove b0
         width, height, depth, n_grad = output_array.shape
 
-        self.cart_bvecs = parse_bvecs(bvec_path)[self.dwi_idx]  # remove b0
+        self.cart_bvecs = self.bvecs[self.dwi_idx]  # subset to this shell (world space)
         # Separate into function for generating input coordinates
         self.input_tensor = create_input_space_prop(width, height, depth)
 
@@ -177,11 +218,12 @@ class MultiShellDataset(Dataset):
 
         if bvec_path and bval_path:
             bvals = parse_bvals(bval_path)
-            all_bvecs = parse_bvecs(bvec_path)
+            # FSL b-vectors are in image voxel space; rotate to world space.
+            all_bvecs = align_bvecs_to_world(parse_bvecs(bvec_path), nifti_file.affine)
         else:
             mrtrix_bvecs = parse_mrtrix(mrtrix_bvec_path)
             bvals = mrtrix_bvecs[:, -1]
-            all_bvecs = mrtrix_bvecs[:, :3]
+            all_bvecs = mrtrix_bvecs[:, :3]   # MRtrix is already in world space
 
         self.shells = shells
 
@@ -191,6 +233,15 @@ class MultiShellDataset(Dataset):
 
         b0_idx = (bvals < bval_delta)
         n_b0 = b0_idx.sum()
+
+        # Store original b0 and non-b0 positions *before* we modify `used` and
+        # append the synthetic mean-b0 volume.  These are needed when
+        # reconstructing the full DWI series at inference time.
+        self.b0_orig_idx = np.where(b0_idx)[0]
+        used_before_b0_removal = used.copy()
+        used_before_b0_removal[b0_idx] = False
+        self.non_b0_used_orig_idx = np.where(used_before_b0_removal)[0]
+
         if n_b0 > 0:
             b0_img = get_mean_b0(nifti_img, b0_idx)
             b0_scale = np.percentile(b0_img, 99) if scale else 1
@@ -261,6 +312,12 @@ class MultiShellDataset(Dataset):
 
     def get_directions(self) -> np.ndarray:
         return self.cart_bvecs
+
+    def get_b0_orig_idx(self) -> np.ndarray:
+        return self.b0_orig_idx
+
+    def get_non_b0_used_orig_idx(self) -> np.ndarray:
+        return self.non_b0_used_orig_idx
 
 
 
