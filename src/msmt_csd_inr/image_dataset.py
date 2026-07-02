@@ -94,7 +94,7 @@ class ImageDataset(Dataset):
     def _load_nifti(self, path: Path) -> None:
         import nibabel as nib
 
-        img = nib.load(path)
+        img = nib.as_closest_canonical(nib.load(path))
         data = img.get_fdata(dtype=np.float32)
 
         if data.ndim not in (3, 4):

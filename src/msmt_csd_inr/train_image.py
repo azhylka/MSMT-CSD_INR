@@ -64,7 +64,7 @@ class TrainConfig:
     output: str = "output/"
     epochs: int = 100
     lr: float = 1e-3
-    batch_size: int = 32768
+    batch_size: int = 131072
     hidden_dim: int = 256
     n_layers: int = 4
     lpos: int = 256
