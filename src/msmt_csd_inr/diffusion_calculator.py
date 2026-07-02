@@ -4,7 +4,7 @@ from functools import lru_cache
 import numpy as np
 import torch
 from dipy.data import get_sphere
-from scipy.special import sph_harm_y as sph_harm
+from scipy.special import sph_harm
 from .utils import (
     cartesian_to_spherical,
     spherical_to_cartesian,

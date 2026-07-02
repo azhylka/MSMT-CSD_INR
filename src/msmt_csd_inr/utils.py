@@ -3,7 +3,7 @@ import torch
 import nibabel as nib
 import yaml
 from pathlib import Path
-from scipy.special import sph_harm_y as sph_harm
+from scipy.special import sph_harm
 from numpy.typing import ArrayLike
 
 
